@@ -138,6 +138,15 @@ run_cell() {
     update="composer update --with illuminate/support:^$laravel --prefer-dist --no-progress"
     [ "$deps" = "lowest" ] && update="$update --prefer-lowest --prefer-stable"
 
+    # Composer 2.9 and newer refuses to install releases with known security
+    # advisories. Laravel 10 and 11 no longer get security fixes, so every
+    # release of them (and of Carbon 2, which Laravel 10 needs) is refused, and
+    # the lowest-dependency cells install old releases on purpose. Those cells
+    # switch the block off for their throwaway install; the others keep it on.
+    if [ "$laravel" -le 11 ] || [ "$deps" = "lowest" ]; then
+        env_args="-e COMPOSER_NO_SECURITY_BLOCKING=1"
+    fi
+
     phpunit="vendor/bin/phpunit"
     if [ "$db" != "sqlite" ]; then
         start_database "$db" || return 1
@@ -145,7 +154,7 @@ run_cell() {
         local connection="$db"
         [ "$laravel" = "10" ] && connection="mysql"
         network_args="--network $NETWORK"
-        env_args="-e DB_CONNECTION=$connection -e DB_HOST=$db -e DB_PORT=3306 -e DB_DATABASE=$DB_NAME -e DB_USERNAME=root -e DB_PASSWORD=$DB_PASSWORD"
+        env_args="$env_args -e DB_CONNECTION=$connection -e DB_HOST=$db -e DB_PORT=3306 -e DB_DATABASE=$DB_NAME -e DB_USERNAME=root -e DB_PASSWORD=$DB_PASSWORD"
         # The MySQL-only test must run here, not be skipped.
         phpunit="$phpunit --fail-on-skipped"
     fi

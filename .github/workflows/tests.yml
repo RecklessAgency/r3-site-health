@@ -43,7 +43,13 @@ jobs:
           extensions: pdo_sqlite
           coverage: none
 
+      # Composer refuses releases with known security advisories. Laravel 10
+      # and 11 no longer get security fixes, so every release of them is
+      # refused, and the lowest runs install old releases on purpose. Only
+      # those test installs switch the block off.
       - name: Install dependencies
+        env:
+          COMPOSER_NO_SECURITY_BLOCKING: ${{ (matrix.laravel <= 11 || matrix.dependencies == 'lowest') && '1' || '0' }}
         run: >
           composer update --with "illuminate/support:^${{ matrix.laravel }}"
           --prefer-dist --no-interaction --no-progress
@@ -106,6 +112,8 @@ jobs:
           coverage: none
 
       - name: Install dependencies
+        env:
+          COMPOSER_NO_SECURITY_BLOCKING: ${{ matrix.laravel <= 11 && '1' || '0' }}
         run: >
           composer update --with "illuminate/support:^${{ matrix.laravel }}"
           --prefer-dist --no-interaction --no-progress
