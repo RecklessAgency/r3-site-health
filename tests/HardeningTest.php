@@ -230,6 +230,49 @@ class HardeningTest extends TestCase
         $this->assertSame('InvalidConfig', json_decode(trim($out), true)['error']);
     }
 
+    public function test_a_failure_outside_a_check_prints_json_with_the_class_name_only(): void
+    {
+        $default = DB::getDefaultConnection();
+        config([
+            'database.connections.broken' => ['driver' => 'sqlite', 'database' => '/srv/private/db-name-in-path.sqlite', 'prefix' => ''],
+            'database.default' => 'broken',
+        ]);
+
+        try {
+            [$exit, $out] = $this->runHealth(['--check' => ['accounts-created']]);
+        } finally {
+            config(['database.default' => $default]);
+        }
+
+        $json = json_decode(trim($out), true);
+
+        $this->assertSame(1, $exit);
+        $this->assertSame(['schema', 'error'], array_keys($json));
+        $this->assertMatchesRegularExpression('/\A[A-Za-z0-9_]+\z/', $json['error']);
+        $this->assertStringNotContainsString('db-name-in-path', $out);
+    }
+
+    public function test_a_check_that_cannot_be_built_prints_json_too(): void
+    {
+        config(['r3-health.checks' => [UnbuildableCheck::class]]);
+
+        [$exit, $out] = $this->runHealth();
+
+        $this->assertSame(1, $exit);
+        $this->assertSame(['schema' => 1, 'error' => 'LogicException'], json_decode(trim($out), true));
+        $this->assertStringNotContainsString('secret', $out);
+    }
+
+    public function test_an_anonymous_exception_does_not_print_its_file_path(): void
+    {
+        config(['r3-health.checks' => [AnonymousFailureCheck::class]]);
+
+        [, $out] = $this->runHealth();
+
+        $this->assertSame(['error' => 'Exception'], json_decode(trim($out), true)['checks']['anonymous-failure']);
+        $this->assertStringNotContainsString('.php', $out);
+    }
+
     public function test_output_that_cannot_be_encoded_is_an_error_object_not_an_empty_line(): void
     {
         [$line, $encoded] = HealthCommand::encode(['schema' => 1, 'checks' => ['x' => ['meta' => ['ratio' => NAN]]]]);
@@ -356,5 +399,26 @@ class UnknownConnectionCheck extends SecondConnectionCheck implements UsesConnec
     public function connections(): array
     {
         return ['no-such-connection'];
+    }
+}
+
+class UnbuildableCheck extends LeakyCheck
+{
+    public function __construct()
+    {
+        throw new \LogicException('secret detail in a constructor');
+    }
+}
+
+class AnonymousFailureCheck extends LeakyCheck
+{
+    public function name(): string
+    {
+        return 'anonymous-failure';
+    }
+
+    public function run(CarbonImmutable $since): Result
+    {
+        throw new class('secret') extends \RuntimeException {};
     }
 }

@@ -31,6 +31,36 @@ class HealthCommand extends Command
 
     public function handle(): int
     {
+        try {
+            return $this->runHealth();
+        } catch (Throwable $e) {
+            // Anything that fails outside a check (the connection, the config, a
+            // check's constructor) is logged in full and printed as a class name.
+            try {
+                report($e);
+            } catch (Throwable) {
+                // Reporting must not turn into output.
+            }
+
+            $this->line(self::encode(['schema' => self::SCHEMA, 'error' => self::errorName($e)])[0]);
+
+            return self::FAILURE;
+        }
+    }
+
+    /**
+     * The class name of an exception, and nothing else. Messages can echo
+     * request data, and an anonymous class name carries a file path.
+     */
+    public static function errorName(Throwable $e): string
+    {
+        $name = class_basename($e);
+
+        return preg_match('/\A[A-Za-z0-9_]{1,80}\z/', $name) === 1 ? $name : 'Exception';
+    }
+
+    private function runHealth(): int
+    {
         $checks = $this->checks();
 
         if ($this->option('list')) {
@@ -122,8 +152,7 @@ class HealthCommand extends Command
                 try {
                     return $check->run($since)->toArray($maxIds);
                 } catch (Throwable $e) {
-                    // Class name only: exception messages can echo request data.
-                    return ['error' => class_basename($e)];
+                    return ['error' => self::errorName($e)];
                 }
             });
 
