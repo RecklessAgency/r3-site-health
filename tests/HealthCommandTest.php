@@ -49,7 +49,8 @@ class HealthCommandTest extends TestCase
         $this->assertTrue($check['snapshot']);
         $this->assertSame(1, $check['count']);
         $this->assertSame([2], $check['ids']);
-        $this->assertSame(['cms' => 1], $check['meta']['counts']);
+        $this->assertSame([2 => 1], $check['meta']['counts']);
+        $this->assertSame([2 => 'cms'], $check['meta']['names']);
     }
 
     public function test_statamic_super_users(): void

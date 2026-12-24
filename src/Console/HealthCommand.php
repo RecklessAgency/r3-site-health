@@ -6,6 +6,7 @@ use Carbon\CarbonImmutable;
 use Composer\InstalledVersions;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
+use JsonException;
 use Reckless\SiteHealth\Contracts\Check;
 use Throwable;
 
@@ -121,13 +122,31 @@ class HealthCommand extends Command
 
     private function emit(array $payload, int $status = self::SUCCESS): int
     {
-        $this->line(json_encode([
+        [$json, $encoded] = self::encode([
             'schema' => self::SCHEMA,
             'package' => $this->packageVersion(),
             'generated_at' => CarbonImmutable::now()->toIso8601String(),
-        ] + $payload, JSON_UNESCAPED_SLASHES));
+        ] + $payload);
 
-        return $status;
+        $this->line($json);
+
+        return $encoded ? $status : self::FAILURE;
+    }
+
+    /**
+     * One line of JSON, whatever the payload holds. Bytes that are not valid
+     * UTF-8 are replaced; anything else that cannot be encoded gives an error
+     * object, never an empty line.
+     *
+     * @return array{0: string, 1: bool} the line and whether the payload was encoded
+     */
+    public static function encode(array $payload): array
+    {
+        try {
+            return [json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE), true];
+        } catch (JsonException) {
+            return ['{"schema":'.self::SCHEMA.',"error":"JsonException"}', false];
+        }
     }
 
     private function packageVersion(): ?string

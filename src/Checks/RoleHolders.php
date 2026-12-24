@@ -15,6 +15,11 @@ use Reckless\SiteHealth\Result;
  */
 class RoleHolders implements Check
 {
+    /**
+     * Role names that are safe to print. Anything else is reported by ID only.
+     */
+    public const SAFE_NAME = '/\A[a-z0-9_-]{1,40}\z/';
+
     public function name(): string
     {
         return 'privileged-roles';
@@ -40,13 +45,20 @@ class RoleHolders implements Check
         $rows = DB::table($pivot)
             ->join($roles, "$roles.id", '=', "$pivot.role_id")
             ->whereNotIn("$roles.name", $unprivileged)
-            ->orderBy("$roles.name")
+            ->orderBy("$roles.id")
             ->orderBy("$pivot.$modelKey")
-            ->get(["$roles.name as role", "$pivot.$modelKey as model_id"]);
+            ->get(["$roles.id as role_id", "$roles.name as role", "$pivot.$modelKey as model_id"]);
 
+        // Keyed by role ID: a role name is text somebody typed, so it is only
+        // printed when it is a plain slug.
         $byRole = [];
+        $names = [];
         foreach ($rows as $row) {
-            $byRole[$row->role][] = $row->model_id;
+            $byRole[$row->role_id][] = $row->model_id;
+
+            if (is_string($row->role) && preg_match(self::SAFE_NAME, $row->role) === 1) {
+                $names[$row->role_id] = $row->role;
+            }
         }
 
         return new Result(
@@ -56,6 +68,7 @@ class RoleHolders implements Check
                 'counts' => array_map('count', $byRole),
                 // A stable fingerprint per role so the agent can spot a change without the full list.
                 'hashes' => array_map(fn (array $ids) => hash('sha256', implode(',', $ids)), $byRole),
+                'names' => $names,
             ],
             snapshot: true,
         );
