@@ -103,7 +103,10 @@ class HealthCommand extends Command
     {
         $connection = DB::connection();
 
-        if (in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
+        // MySQL only allows this outside a transaction; inside one (for example a
+        // test wrapped in a transaction) the rolled-back savepoint still applies.
+        if ($connection->transactionLevel() === 0
+            && in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
             $connection->statement('SET TRANSACTION READ ONLY');
         }
 
