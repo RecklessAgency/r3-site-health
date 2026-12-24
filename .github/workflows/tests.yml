@@ -1,0 +1,118 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # In-memory SQLite. Keep this list in step with scripts/matrix.sh.
+  sqlite:
+    name: Laravel ${{ matrix.laravel }}, PHP ${{ matrix.php }}, ${{ matrix.dependencies }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { laravel: 10, php: '8.1', dependencies: highest }
+          - { laravel: 10, php: '8.3', dependencies: highest }
+          - { laravel: 10, php: '8.1', dependencies: lowest }
+          - { laravel: 11, php: '8.2', dependencies: highest }
+          - { laravel: 11, php: '8.4', dependencies: highest }
+          - { laravel: 11, php: '8.2', dependencies: lowest }
+          - { laravel: 12, php: '8.2', dependencies: highest }
+          - { laravel: 12, php: '8.4', dependencies: highest }
+          - { laravel: 12, php: '8.2', dependencies: lowest }
+          - { laravel: 13, php: '8.3', dependencies: highest }
+          - { laravel: 13, php: '8.6', dependencies: highest }
+          - { laravel: 13, php: '8.3', dependencies: lowest }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite
+          coverage: none
+
+      - name: Install dependencies
+        run: >
+          composer update --with "illuminate/support:^${{ matrix.laravel }}"
+          --prefer-dist --no-interaction --no-progress
+          ${{ matrix.dependencies == 'lowest' && '--prefer-lowest --prefer-stable' || '' }}
+
+      - name: Show versions
+        run: composer show | grep -E '^(laravel/framework|orchestra/testbench|phpunit/phpunit|nesbot/carbon) '
+
+      - name: Run tests
+        run: vendor/bin/phpunit
+
+  # Real servers: the read-only transaction only exists on MySQL and MariaDB.
+  database:
+    name: Laravel ${{ matrix.laravel }}, PHP ${{ matrix.php }}, ${{ matrix.database }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Laravel 10 has no mariadb driver: it talks to MariaDB through the mysql one.
+          - { laravel: 10, php: '8.1', database: mysql, connection: mysql, port: 3306 }
+          - { laravel: 10, php: '8.1', database: mariadb, connection: mysql, port: 3307 }
+          - { laravel: 13, php: '8.6', database: mysql, connection: mysql, port: 3306 }
+          - { laravel: 13, php: '8.6', database: mariadb, connection: mariadb, port: 3307 }
+    services:
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: matrix
+          MYSQL_DATABASE: r3_health
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pmatrix"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: matrix
+          MARIADB_DATABASE: r3_health
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      DB_CONNECTION: ${{ matrix.connection }}
+      DB_HOST: 127.0.0.1
+      DB_PORT: ${{ matrix.port }}
+      DB_DATABASE: r3_health
+      DB_USERNAME: root
+      DB_PASSWORD: matrix
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_mysql
+          coverage: none
+
+      - name: Install dependencies
+        run: >
+          composer update --with "illuminate/support:^${{ matrix.laravel }}"
+          --prefer-dist --no-interaction --no-progress
+
+      - name: Show versions
+        run: composer show | grep -E '^(laravel/framework|orchestra/testbench|phpunit/phpunit|nesbot/carbon) '
+
+      # The MySQL-only test must run here, not be skipped.
+      - name: Run tests
+        run: vendor/bin/phpunit --fail-on-skipped
