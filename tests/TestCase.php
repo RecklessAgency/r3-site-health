@@ -72,6 +72,24 @@ abstract class TestCase extends Testbench
             $t->unsignedBigInteger('model_id');
         });
 
+        Schema::create('role_has_permissions', function (Blueprint $t) {
+            $t->unsignedBigInteger('permission_id');
+            $t->unsignedBigInteger('role_id');
+        });
+        Schema::create('model_has_permissions', function (Blueprint $t) {
+            $t->unsignedBigInteger('permission_id');
+            $t->string('model_type');
+            $t->unsignedBigInteger('model_id');
+        });
+        // Statamic's eloquent user driver keeps role and group handles as text.
+        Schema::create('role_user', function (Blueprint $t) {
+            $t->unsignedBigInteger('user_id');
+            $t->string('role_id');
+        });
+        Schema::create('group_user', function (Blueprint $t) {
+            $t->unsignedBigInteger('user_id');
+            $t->string('group_id');
+        });
         Schema::connection('second')->create('audit', function (Blueprint $t) {
             $t->id();
             $t->string('note');
@@ -96,7 +114,7 @@ abstract class TestCase extends Testbench
 
     protected function dropTables(): void
     {
-        foreach (['subscribers', 'model_has_roles', 'roles', 'users'] as $table) {
+        foreach (['subscribers', 'group_user', 'role_user', 'model_has_permissions', 'role_has_permissions', 'model_has_roles', 'roles', 'users'] as $table) {
             Schema::dropIfExists($table);
         }
     }

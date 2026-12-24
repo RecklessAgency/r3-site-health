@@ -344,7 +344,7 @@ class HardeningTest extends TestCase
         // Every query either aggregates in the database or carries a limit.
         $this->assertNotEmpty($queries);
         foreach ($queries as $sql) {
-            $this->assertMatchesRegularExpression('/count\(\*\)|\blimit\b|\bmax\(|pragma|information_schema/', $sql, $sql);
+            $this->assertMatchesRegularExpression('/count\(\*\)|\blimit\b|\b(max|min)\(|pragma|information_schema/', $sql, $sql);
         }
     }
 
@@ -370,6 +370,90 @@ class HardeningTest extends TestCase
         $this->assertTrue($roles['meta']['rows_capped']);
         // Role 2 was read in full; role 3 was cut, so it has no fingerprint.
         $this->assertSame([2], array_keys($roles['meta']['hashes']));
+    }
+
+    public function test_roles_snapshot_covers_role_permissions_and_direct_permissions(): void
+    {
+        DB::table('model_has_roles')->insert(['role_id' => 3, 'model_type' => 'App\Models\User', 'model_id' => 1]);
+        DB::table('role_has_permissions')->insert([
+            ['permission_id' => 10, 'role_id' => 3],
+            ['permission_id' => 11, 'role_id' => 3],
+            ['permission_id' => 10, 'role_id' => 1],
+        ]);
+        DB::table('model_has_permissions')->insert(['permission_id' => 11, 'model_type' => 'App\Models\User', 'model_id' => 8]);
+
+        $before = $this->health(['--check' => ['privileged-roles']])['checks']['privileged-roles']['meta'];
+
+        // The unprivileged customer role (1) is covered too.
+        $this->assertSame([1 => 1, 3 => 2], $before['role_permissions']['counts']);
+        $this->assertSame([1, 3], array_keys($before['role_permissions']['hashes']));
+        $this->assertSame(1, $before['direct_permissions']['count']);
+        $this->assertSame(1, $before['direct_permissions']['holders']);
+
+        // Quietly giving customers an admin permission, and one user a direct permission.
+        DB::table('role_has_permissions')->insert(['permission_id' => 11, 'role_id' => 1]);
+        DB::table('model_has_permissions')->insert(['permission_id' => 10, 'model_type' => 'App\Models\User', 'model_id' => 9]);
+
+        $after = $this->health(['--check' => ['privileged-roles']])['checks']['privileged-roles']['meta'];
+
+        $this->assertSame($before['hashes'], $after['hashes']);
+        $this->assertSame($before['role_permissions']['hashes'][3], $after['role_permissions']['hashes'][3]);
+        $this->assertNotSame($before['role_permissions']['hashes'][1], $after['role_permissions']['hashes'][1]);
+        $this->assertSame(2, $after['direct_permissions']['holders']);
+        $this->assertNotSame($before['direct_permissions']['hash'], $after['direct_permissions']['hash']);
+    }
+
+    public function test_roles_snapshot_works_without_the_permission_tables(): void
+    {
+        Schema::drop('role_has_permissions');
+        Schema::drop('model_has_permissions');
+
+        $check = $this->health(['--check' => ['privileged-roles']])['checks']['privileged-roles'];
+
+        $this->assertArrayNotHasKey('error', $check);
+        $this->assertNull($check['meta']['role_permissions']);
+        $this->assertNull($check['meta']['direct_permissions']);
+    }
+
+    public function test_statamic_snapshot_covers_role_and_group_membership_without_printing_handles(): void
+    {
+        $this->user(1, '2026-12-01 00:00:00', super: true);
+        DB::table('role_user')->insert(['user_id' => 2, 'role_id' => 'editor']);
+        DB::table('group_user')->insert(['user_id' => 2, 'group_id' => 'Marketing team']);
+
+        [, $out] = $this->runHealth(['--check' => ['statamic-super-users']]);
+        $before = json_decode(trim($out), true)['checks']['statamic-super-users']['meta'];
+
+        $this->assertStringNotContainsString('editor', $out);
+        $this->assertStringNotContainsString('Marketing', $out);
+        $this->assertSame(1, $before['roles']['memberships']);
+        $this->assertSame(1, $before['groups']['members']);
+
+        DB::table('role_user')->insert(['user_id' => 3, 'role_id' => 'admin']);
+
+        $after = $this->health(['--check' => ['statamic-super-users']])['checks']['statamic-super-users']['meta'];
+
+        $this->assertSame($before['hash'], $after['hash']);
+        $this->assertSame($before['groups']['hash'], $after['groups']['hash']);
+        $this->assertSame(2, $after['roles']['members']);
+        $this->assertNotSame($before['roles']['hash'], $after['roles']['hash']);
+    }
+
+    public function test_accounts_created_reports_the_id_high_water_mark_and_backdated_rows(): void
+    {
+        $this->user(1, '2026-12-01 00:00:00');
+        $this->user(2, '2026-12-24 11:00:00');
+        // Created now but dated last year, and one with no date at all: neither is in the window.
+        $this->user(3, '2025-06-01 00:00:00');
+        DB::table('users')->insert(['id' => 4, 'email' => 'u4@example.test', 'created_at' => null]);
+
+        $check = $this->health(['--check' => ['accounts-created']])['checks']['accounts-created'];
+
+        $this->assertSame(1, $check['count']);
+        $this->assertSame(4, $check['meta']['max_id']);
+        $this->assertSame(1, $check['meta']['backdated']);
+        $this->assertSame(1, $check['meta']['undated']);
+        $this->assertSame(0, $check['meta_dropped']);
     }
 
     public function test_output_that_cannot_be_encoded_is_an_error_object_not_an_empty_line(): void

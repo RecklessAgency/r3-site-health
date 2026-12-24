@@ -37,8 +37,32 @@ class AccountsCreated implements Check
         return new Result(
             count: $count,
             ids: $ids,
-            meta: $this->busiestHour($inWindow, $column, $count),
+            meta: $this->busiestHour($inWindow, $column, $count) + $this->outOfWindow($table, $column, $since, $inWindow),
         );
+    }
+
+    /**
+     * Signs of accounts that would not show in the window: rows whose date was
+     * set in the past or left empty. Only meaningful for auto-increment IDs.
+     *
+     * @param  callable(): Builder  $inWindow
+     * @return array<string, int|null>
+     */
+    private function outOfWindow(string $table, string $column, CarbonImmutable $since, callable $inWindow): array
+    {
+        $maxId = DB::table($table)->max('id');
+        $firstInWindow = $inWindow()->min('id');
+        $numeric = fn ($id): bool => is_int($id) || (is_string($id) && ctype_digit($id));
+
+        return [
+            // The agent compares this with the last run: a jump larger than the counts explain means unseen rows.
+            'max_id' => $numeric($maxId) ? (int) $maxId : null,
+            // Rows newer by ID than the first account in the window, but dated before it.
+            'backdated' => $numeric($firstInWindow)
+                ? DB::table($table)->where('id', '>', $firstInWindow)->where($column, '<', $since)->count()
+                : null,
+            'undated' => DB::table($table)->whereNull($column)->count(),
+        ];
     }
 
     /**
