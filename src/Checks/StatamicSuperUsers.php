@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Schema;
 use Reckless\SiteHealth\Contracts\Check;
 use Reckless\SiteHealth\Result;
 use Reckless\SiteHealth\Support\Identifier;
+use Reckless\SiteHealth\Support\Rows;
 
 /**
  * Statamic super users when Statamic stores users in the database (snapshot).
@@ -33,12 +34,18 @@ class StatamicSuperUsers implements Check
             return new Result(0, [], ['skipped' => 'no-super-column'], snapshot: true);
         }
 
-        $ids = DB::table($table)->where($column, true)->orderBy('id')->pluck('id')->all();
+        $cap = Rows::cap();
+        $count = DB::table($table)->where($column, true)->count();
+        $ids = DB::table($table)->where($column, true)->orderBy('id')->limit($cap)->pluck('id')->all();
 
         return new Result(
-            count: count($ids),
+            count: $count,
             ids: $ids,
-            meta: ['hash' => hash('sha256', implode(',', $ids))],
+            meta: [
+                // Left out when the list was cut: a fingerprint of part of it would mislead.
+                'hash' => $count > $cap ? null : hash('sha256', implode(',', $ids)),
+                'rows_capped' => $count > $cap,
+            ],
             snapshot: true,
         );
     }

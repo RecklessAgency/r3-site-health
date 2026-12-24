@@ -315,6 +315,63 @@ class HardeningTest extends TestCase
         $this->assertSame(['leaky'], array_keys($out['checks']));
     }
 
+    public function test_accounts_created_reads_only_the_ids_it_prints(): void
+    {
+        $rows = [];
+        foreach (range(1, 3000) as $id) {
+            $hour = $id <= 2000 ? '10' : '11';
+            $rows[] = ['id' => $id, 'email' => "u$id@example.test", 'created_at' => "2026-12-24 $hour:00:00"];
+        }
+        foreach (array_chunk($rows, 500) as $chunk) {
+            DB::table('users')->insert($chunk);
+        }
+
+        $queries = [];
+        DB::listen(function ($query) use (&$queries) {
+            if (str_contains($query->sql, 'users')) {
+                $queries[] = strtolower($query->sql);
+            }
+        });
+
+        $check = $this->health(['--check' => ['accounts-created'], '--since' => '7d'])['checks']['accounts-created'];
+
+        $this->assertSame(3000, $check['count']);
+        $this->assertCount(200, $check['ids']);
+        $this->assertTrue($check['ids_truncated']);
+        $this->assertSame('2026-12-24T10:00', $check['meta']['busiest_hour']);
+        $this->assertSame(2000, $check['meta']['busiest_hour_count']);
+
+        // Every query either aggregates in the database or carries a limit.
+        $this->assertNotEmpty($queries);
+        foreach ($queries as $sql) {
+            $this->assertMatchesRegularExpression('/count\(\*\)|\blimit\b|\bmax\(|pragma|information_schema/', $sql, $sql);
+        }
+    }
+
+    public function test_built_in_checks_never_read_more_than_the_row_cap(): void
+    {
+        config(['r3-health.max_rows' => 3]);
+        foreach (range(1, 5) as $id) {
+            $this->user($id, '2026-12-01 00:00:00', super: true);
+            DB::table('model_has_roles')->insert(['role_id' => $id <= 4 ? 3 : 2, 'model_type' => 'App\Models\User', 'model_id' => $id]);
+        }
+
+        $checks = $this->health([])['checks'];
+
+        $super = $checks['statamic-super-users'];
+        $this->assertSame(5, $super['count']);
+        $this->assertSame([1, 2, 3], $super['ids']);
+        $this->assertTrue($super['meta']['rows_capped']);
+        $this->assertNull($super['meta']['hash']);
+
+        $roles = $checks['privileged-roles'];
+        $this->assertSame(5, $roles['count']);
+        $this->assertSame([2 => 1, 3 => 4], $roles['meta']['counts']);
+        $this->assertTrue($roles['meta']['rows_capped']);
+        // Role 2 was read in full; role 3 was cut, so it has no fingerprint.
+        $this->assertSame([2], array_keys($roles['meta']['hashes']));
+    }
+
     public function test_output_that_cannot_be_encoded_is_an_error_object_not_an_empty_line(): void
     {
         [$line, $encoded] = HealthCommand::encode(['schema' => 1, 'checks' => ['x' => ['meta' => ['ratio' => NAN]]]]);

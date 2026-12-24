@@ -26,6 +26,9 @@ return [
     // Most IDs any one check returns. The count is always exact.
     'max_ids' => 200,
 
+    // Most rows any one query of a built-in check reads into PHP (never more than 50,000).
+    'max_rows' => 5000,
+
     // Shortest and longest window the agent may ask for.
     'min_window_minutes' => 5,
     'max_window_days' => 7,

@@ -3,11 +3,13 @@
 namespace Reckless\SiteHealth\Checks;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Reckless\SiteHealth\Contracts\Check;
 use Reckless\SiteHealth\Result;
 use Reckless\SiteHealth\Support\Identifier;
+use Reckless\SiteHealth\Support\Rows;
 
 /**
  * Who holds each privileged Spatie role right now. Spatie's pivot table has no
@@ -43,11 +45,28 @@ class RoleHolders implements Check
 
         $unprivileged = config('r3-health.roles.unprivileged', ['customer']);
 
-        $rows = DB::table($pivot)
+        $holders = fn (): Builder => DB::table($pivot)
             ->join($roles, "$roles.id", '=', "$pivot.role_id")
-            ->whereNotIn("$roles.name", $unprivileged)
+            ->whereNotIn("$roles.name", $unprivileged);
+
+        $cap = Rows::cap();
+
+        // Exact counts come from the database; the rows behind the IDs and
+        // hashes are bounded, so a role held by most users cannot flood PHP.
+        $count = $holders()->count();
+        $counts = $holders()
+            ->groupBy("$roles.id")
+            ->orderBy("$roles.id")
+            ->limit($cap)
+            ->selectRaw($this->column("$roles.id").' as role_id, count(*) as total')
+            ->pluck('total', 'role_id')
+            ->map(fn ($total) => (int) $total)
+            ->all();
+
+        $rows = $holders()
             ->orderBy("$roles.id")
             ->orderBy("$pivot.$modelKey")
+            ->limit($cap)
             ->get(["$roles.id as role_id", "$roles.name as role", "$pivot.$modelKey as model_id"]);
 
         // Keyed by role ID: a role name is text somebody typed, so it is only
@@ -62,16 +81,25 @@ class RoleHolders implements Check
             }
         }
 
+        // A fingerprint of a partly read list would change for the wrong reasons, so it is left out.
+        $complete = array_filter($byRole, fn (array $ids, $role) => count($ids) === ($counts[$role] ?? null), ARRAY_FILTER_USE_BOTH);
+
         return new Result(
-            count: $rows->count(),
+            count: $count,
             ids: $rows->pluck('model_id')->unique()->values()->all(),
             meta: [
-                'counts' => array_map('count', $byRole),
+                'counts' => $counts,
                 // A stable fingerprint per role so the agent can spot a change without the full list.
-                'hashes' => array_map(fn (array $ids) => hash('sha256', implode(',', $ids)), $byRole),
+                'hashes' => array_map(fn (array $ids) => hash('sha256', implode(',', $ids)), $complete),
                 'names' => $names,
+                'rows_capped' => $count > $cap,
             ],
             snapshot: true,
         );
+    }
+
+    private function column(string $qualified): string
+    {
+        return DB::connection()->getQueryGrammar()->wrap($qualified);
     }
 }
