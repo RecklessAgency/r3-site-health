@@ -1,0 +1,37 @@
+{
+    "name": "reckless/r3-site-health",
+    "description": "Read-only application health checks that the R3 server agent runs on demand (counts and IDs only).",
+    "type": "library",
+    "license": "proprietary",
+    "require": {
+        "php": "^8.2",
+        "illuminate/console": "^11.0|^12.0",
+        "illuminate/database": "^11.0|^12.0",
+        "illuminate/support": "^11.0|^12.0"
+    },
+    "require-dev": {
+        "orchestra/testbench": "^9.0|^10.0",
+        "phpunit/phpunit": "^11.0|^12.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Reckless\\SiteHealth\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Reckless\\SiteHealth\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Reckless\\SiteHealth\\SiteHealthServiceProvider"
+            ]
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable"
+}
