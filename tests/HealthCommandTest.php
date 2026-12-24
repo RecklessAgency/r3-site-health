@@ -19,9 +19,31 @@ class HealthCommandTest extends TestCase
         return [SiteHealthServiceProvider::class];
     }
 
+    /**
+     * In-memory SQLite by default. Set DB_CONNECTION to mysql or mariadb (with
+     * DB_HOST, DB_PORT, DB_DATABASE, DB_USERNAME and DB_PASSWORD) to run the
+     * suite against a real server: the read-only transaction only exists there.
+     * Laravel 10 has no mariadb driver, so use mysql for a MariaDB server on it.
+     */
     protected function defineEnvironment($app): void
     {
-        $app['config']->set('database.default', 'testing');
+        $connection = env('DB_CONNECTION', 'testing');
+
+        $app['config']->set('database.default', $connection);
+
+        if ($connection !== 'testing') {
+            $app['config']->set("database.connections.$connection", [
+                'driver' => $connection,
+                'host' => env('DB_HOST', '127.0.0.1'),
+                'port' => env('DB_PORT', '3306'),
+                'database' => env('DB_DATABASE', 'r3_health'),
+                'username' => env('DB_USERNAME', 'root'),
+                'password' => env('DB_PASSWORD', ''),
+                'charset' => 'utf8mb4',
+                'collation' => 'utf8mb4_unicode_ci',
+                'prefix' => '',
+            ]);
+        }
     }
 
     protected function setUp(): void
@@ -29,6 +51,9 @@ class HealthCommandTest extends TestCase
         parent::setUp();
 
         CarbonImmutable::setTestNow('2026-12-24 12:00:00');
+
+        // A real server keeps tables between tests, unlike in-memory SQLite.
+        $this->dropTables();
 
         Schema::create('users', function (Blueprint $t) {
             $t->id();
@@ -47,6 +72,31 @@ class HealthCommandTest extends TestCase
         });
 
         DB::table('roles')->insert([['id' => 1, 'name' => 'customer'], ['id' => 2, 'name' => 'cms'], ['id' => 3, 'name' => 'admin']]);
+    }
+
+    protected function tearDown(): void
+    {
+        while (DB::transactionLevel() > 0) {
+            DB::rollBack();
+        }
+
+        $this->dropTables();
+
+        CarbonImmutable::setTestNow();
+
+        parent::tearDown();
+    }
+
+    private function dropTables(): void
+    {
+        foreach (['model_has_roles', 'roles', 'users'] as $table) {
+            Schema::dropIfExists($table);
+        }
+    }
+
+    private function onMySql(): bool
+    {
+        return in_array(DB::connection()->getDriverName(), ['mysql', 'mariadb'], true);
     }
 
     private function health(array $args): array
@@ -138,12 +188,61 @@ class HealthCommandTest extends TestCase
 
     public function test_a_check_cannot_write(): void
     {
-        $this->app->bind(WritingCheck::class, fn () => new WritingCheck);
         config()->set('r3-health.checks', [WritingCheck::class]);
 
         $this->health([]);
 
+        $this->assertSame(0, DB::transactionLevel());
         $this->assertSame(0, DB::table('users')->count());
+    }
+
+    public function test_a_write_inside_a_check_fails_on_mysql_and_is_rolled_back(): void
+    {
+        if (! $this->onMySql()) {
+            $this->markTestSkipped('Needs a MySQL or MariaDB server: set DB_CONNECTION.');
+        }
+
+        config()->set('r3-health.checks', [WritingCheck::class]);
+
+        $statements = [];
+        DB::listen(function ($query) use (&$statements) {
+            $statements[] = $query->sql;
+        });
+
+        $out = $this->health([]);
+
+        // The server refuses the insert, so the check reports an error rather than a result.
+        $this->assertSame(['error' => 'QueryException'], $out['checks']['writing']);
+        $this->assertContains('SET TRANSACTION READ ONLY', $statements);
+        $this->assertSame(0, DB::transactionLevel());
+        $this->assertSame(0, DB::table('users')->count());
+
+        // Read-only covers that one transaction: the connection can write again afterwards.
+        $this->user(1, '2026-12-24 11:00:00');
+        $this->assertSame(1, DB::table('users')->count());
+    }
+
+    public function test_inside_an_open_transaction_the_write_is_still_rolled_back(): void
+    {
+        config()->set('r3-health.checks', [WritingCheck::class]);
+
+        $statements = [];
+        DB::listen(function ($query) use (&$statements) {
+            $statements[] = $query->sql;
+        });
+
+        DB::beginTransaction();
+
+        $out = $this->health([]);
+
+        // The transaction cannot be made read-only once it is open, so the
+        // write runs and the savepoint around the check undoes it.
+        $this->assertSame(1, $out['checks']['writing']['count']);
+        $this->assertNotContains('SET TRANSACTION READ ONLY', $statements);
+        $this->assertSame(1, DB::transactionLevel());
+        $this->assertSame(0, DB::table('users')->count());
+
+        DB::rollBack();
     }
 
     public function test_errors_report_the_class_name_only(): void
