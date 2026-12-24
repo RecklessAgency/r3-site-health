@@ -81,7 +81,7 @@ class HealthCommandTest extends TestCase
 
     public function test_rejects_bad_windows_and_unknown_checks(): void
     {
-        foreach (['1m', '8d', '2w', '1h; rm -rf /', ''] as $since) {
+        foreach (['1m', '8d', '2w', '1h; rm -rf /', '', "2h\n", "\n2h", ' 2h'] as $since) {
             $this->assertSame(2, Artisan::call('r3:health', ['--since' => $since]), $since);
         }
 

@@ -22,6 +22,16 @@ class HealthCommand extends Command
      */
     public const ALREADY_RUNNING = 3;
 
+    /**
+     * Check names: short kebab-case, as passed to --check.
+     */
+    public const CHECK_NAME = '/\A[a-z0-9-]{1,64}\z/';
+
+    /**
+     * Most --check values one run accepts.
+     */
+    public const MAX_CHECK_OPTIONS = 20;
+
     protected $signature = 'r3:health
         {--check=* : Check name(s) to run; all checks when omitted}
         {--since=24h : Window as minutes, hours or days, for example 30m, 2h, 7d}
@@ -74,10 +84,22 @@ class HealthCommand extends Command
             return $this->emit(['error' => 'invalid --since'], self::INVALID);
         }
 
-        $wanted = $this->option('check');
+        $wanted = array_values(array_unique((array) $this->option('check')));
+
+        if (count($wanted) > self::MAX_CHECK_OPTIONS) {
+            return $this->emit(['error' => 'too many --check values'], self::INVALID);
+        }
+
+        foreach ($wanted as $name) {
+            if (! is_string($name) || preg_match(self::CHECK_NAME, $name) !== 1) {
+                return $this->emit(['error' => 'invalid --check'], self::INVALID);
+            }
+        }
+
+        // Unknown names are counted, never repeated back.
         $unknown = array_diff($wanted, array_keys($checks));
         if ($unknown !== []) {
-            return $this->emit(['error' => 'unknown check', 'unknown' => array_values($unknown)], self::INVALID);
+            return $this->emit(['error' => 'unknown check', 'unknown_count' => count($unknown)], self::INVALID);
         }
 
         $run = $wanted === [] ? $checks : array_intersect_key($checks, array_flip($wanted));
@@ -246,8 +268,14 @@ class HealthCommand extends Command
         $checks = [];
         foreach (config('r3-health.checks', []) as $class) {
             $check = app($class);
-            if ($check instanceof Check) {
-                $checks[$check->name()] = $check;
+            if (! $check instanceof Check) {
+                continue;
+            }
+
+            // The name becomes a JSON key, so a check with any other kind of name is left out.
+            $name = $check->name();
+            if (preg_match(self::CHECK_NAME, $name) === 1) {
+                $checks[$name] = $check;
             }
         }
 
@@ -271,7 +299,7 @@ class HealthCommand extends Command
 
     private function parseSince(string $value): ?CarbonImmutable
     {
-        if (! preg_match('/^(\d{1,4})(m|h|d)$/', $value, $m)) {
+        if (! preg_match('/\A(\d{1,4})(m|h|d)\z/', $value, $m)) {
             return null;
         }
 
