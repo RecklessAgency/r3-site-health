@@ -22,7 +22,7 @@ class HealthCommandTest extends TestCase
         $this->assertSame(1, $out['schema']);
         $this->assertSame(3, $out['checks']['accounts-created']['count']);
         $this->assertSame([2, 3, 4], $out['checks']['accounts-created']['ids']);
-        $this->assertSame('2026-12-24 09:00', $out['checks']['accounts-created']['meta']['busiest_hour']);
+        $this->assertSame('2026-12-24T09:00', $out['checks']['accounts-created']['meta']['busiest_hour']);
         $this->assertSame(2, $out['checks']['accounts-created']['meta']['busiest_hour_count']);
     }
 

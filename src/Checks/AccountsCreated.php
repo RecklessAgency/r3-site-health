@@ -6,6 +6,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Reckless\SiteHealth\Contracts\Check;
 use Reckless\SiteHealth\Result;
+use Reckless\SiteHealth\Support\Identifier;
 
 class AccountsCreated implements Check
 {
@@ -21,8 +22,8 @@ class AccountsCreated implements Check
 
     public function run(CarbonImmutable $since): Result
     {
-        $table = config('r3-health.accounts.table', 'users');
-        $column = config('r3-health.accounts.created_at', 'created_at');
+        $table = Identifier::config('r3-health.accounts.table', 'users');
+        $column = Identifier::config('r3-health.accounts.created_at', 'created_at');
 
         $rows = DB::table($table)
             ->where($column, '>=', $since)
@@ -31,7 +32,7 @@ class AccountsCreated implements Check
 
         $perHour = [];
         foreach ($rows as $row) {
-            $hour = CarbonImmutable::parse($row->{$column})->format('Y-m-d H:00');
+            $hour = CarbonImmutable::parse($row->{$column})->format('Y-m-d\TH:00');
             $perHour[$hour] = ($perHour[$hour] ?? 0) + 1;
         }
 

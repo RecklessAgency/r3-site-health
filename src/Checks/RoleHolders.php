@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Reckless\SiteHealth\Contracts\Check;
 use Reckless\SiteHealth\Result;
+use Reckless\SiteHealth\Support\Identifier;
 
 /**
  * Who holds each privileged Spatie role right now. Spatie's pivot table has no
@@ -32,12 +33,12 @@ class RoleHolders implements Check
 
     public function run(CarbonImmutable $since): Result
     {
-        $roles = config('permission.table_names.roles', 'roles');
-        $pivot = config('permission.table_names.model_has_roles', 'model_has_roles');
-        $modelKey = config('permission.column_names.model_morph_key', 'model_id');
+        $roles = Identifier::config('permission.table_names.roles', 'roles');
+        $pivot = Identifier::config('permission.table_names.model_has_roles', 'model_has_roles');
+        $modelKey = Identifier::config('permission.column_names.model_morph_key', 'model_id');
 
         if (! Schema::hasTable($roles) || ! Schema::hasTable($pivot)) {
-            return new Result(0, [], ['skipped' => 'spatie tables not found'], snapshot: true);
+            return new Result(0, [], ['skipped' => 'spatie-tables-not-found'], snapshot: true);
         }
 
         $unprivileged = config('r3-health.roles.unprivileged', ['customer']);

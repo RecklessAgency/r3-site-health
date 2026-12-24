@@ -87,7 +87,7 @@ abstract class TestCase extends Testbench
 
     protected function dropTables(): void
     {
-        foreach (['model_has_roles', 'roles', 'users'] as $table) {
+        foreach (['subscribers', 'model_has_roles', 'roles', 'users'] as $table) {
             Schema::dropIfExists($table);
         }
     }

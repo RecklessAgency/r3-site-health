@@ -27,7 +27,7 @@ class HealthCommand extends Command
 
         if ($this->option('list')) {
             return $this->emit([
-                'checks' => collect($checks)->map(fn (Check $c) => $c->description())->all(),
+                'checks' => collect($checks)->map(fn (Check $c) => $this->describe($c))->all(),
             ]);
         }
 
@@ -77,6 +77,21 @@ class HealthCommand extends Command
         }
 
         return $checks;
+    }
+
+    /**
+     * Descriptions are written by developers, but they are still held to one
+     * short line of printable ASCII.
+     */
+    private function describe(Check $check): string
+    {
+        try {
+            $description = $check->description();
+        } catch (Throwable) {
+            return '';
+        }
+
+        return preg_match('/\A[\x20-\x7E]{0,200}\z/', $description) === 1 ? $description : '';
     }
 
     private function parseSince(string $value): ?CarbonImmutable
