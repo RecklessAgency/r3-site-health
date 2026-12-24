@@ -18,9 +18,9 @@ abstract class TestCase extends Testbench
     }
 
     /**
-     * In-memory SQLite by default. Set DB_CONNECTION to mysql or mariadb (with
-     * DB_HOST, DB_PORT, DB_DATABASE, DB_USERNAME and DB_PASSWORD) to run the
-     * suite against a real server: the read-only transaction only exists there.
+     * In-memory SQLite by default. Set DB_CONNECTION to mysql, mariadb or pgsql
+     * (with DB_HOST, DB_PORT, DB_DATABASE, DB_USERNAME and DB_PASSWORD) to run
+     * the suite against a real server: server-side read-only only exists there.
      * Laravel 10 has no mariadb driver, so use mysql for a MariaDB server on it.
      */
     protected function defineEnvironment($app): void
@@ -33,17 +33,19 @@ abstract class TestCase extends Testbench
         $app['config']->set('database.connections.second', ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']);
 
         if ($connection !== 'testing') {
+            $pgsql = $connection === 'pgsql';
+
             $app['config']->set("database.connections.$connection", [
                 'driver' => $connection,
                 'host' => env('DB_HOST', '127.0.0.1'),
-                'port' => env('DB_PORT', '3306'),
+                'port' => env('DB_PORT', $pgsql ? '5432' : '3306'),
                 'database' => env('DB_DATABASE', 'r3_health'),
-                'username' => env('DB_USERNAME', 'root'),
+                'username' => env('DB_USERNAME', $pgsql ? 'postgres' : 'root'),
                 'password' => env('DB_PASSWORD', ''),
-                'charset' => 'utf8mb4',
-                'collation' => 'utf8mb4_unicode_ci',
                 'prefix' => '',
-            ]);
+            ] + ($pgsql
+                ? ['charset' => 'utf8', 'search_path' => 'public', 'sslmode' => 'prefer']
+                : ['charset' => 'utf8mb4', 'collation' => 'utf8mb4_unicode_ci']));
         }
     }
 

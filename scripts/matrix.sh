@@ -8,13 +8,14 @@
 #   scripts/matrix.sh 13 mysql        only cells whose label contains both words
 #
 # Each cell gets a throwaway copy of the tracked files, so the working tree and
-# its vendor folder are never touched. MySQL and MariaDB containers are started
-# only when a selected cell needs them, and removed on exit.
+# its vendor folder are never touched. MySQL, MariaDB and PostgreSQL containers
+# are started only when a selected cell needs them, and removed on exit.
 #
 # Environment:
 #   MATRIX_TMP     where the throwaway copies and logs go (default: a new temp dir)
 #   MATRIX_KEEP=1  keep the copies after the run (logs are always kept)
 #   PHP_NEWEST     newest PHP image to test Laravel 13 on (default: 8.6)
+#   DB_WAIT        seconds to wait for a database container to start (default: 600)
 
 set -uo pipefail
 
@@ -44,6 +45,7 @@ CELLS="
 10 8.1 mariadb highest
 13 $PHP_NEWEST mysql highest
 13 $PHP_NEWEST mariadb highest
+13 $PHP_NEWEST pgsql highest
 "
 
 mkdir -p "$TMP/logs" "$TMP/composer-cache"
@@ -80,9 +82,9 @@ image_for() {
         docker build -q -t "$tag" - >/dev/null <<EOF || return 1
 FROM php:$php-cli
 RUN apt-get update -qq \\
-    && apt-get install -y -qq --no-install-recommends unzip git >/dev/null \\
+    && apt-get install -y -qq --no-install-recommends unzip git libpq-dev >/dev/null \\
     && rm -rf /var/lib/apt/lists/* \\
-    && docker-php-ext-install pdo_mysql >/dev/null
+    && docker-php-ext-install pdo_mysql pdo_pgsql >/dev/null
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 ENV COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_NO_INTERACTION=1 COMPOSER_HOME=/composer
 EOF
@@ -96,27 +98,39 @@ start_database() {
 
     docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create "$NETWORK" >/dev/null
 
-    if [ "$kind" = "mysql" ]; then
-        image="mysql:8"
-        docker run -d --name "$name" --network "$NETWORK" --network-alias "$kind" \
-            -e MYSQL_ROOT_PASSWORD="$DB_PASSWORD" -e MYSQL_DATABASE="$DB_NAME" "$image" >/dev/null || return 1
-    else
-        image="mariadb:11"
-        docker run -d --name "$name" --network "$NETWORK" --network-alias "$kind" \
-            -e MARIADB_ROOT_PASSWORD="$DB_PASSWORD" -e MARIADB_DATABASE="$DB_NAME" "$image" >/dev/null || return 1
-    fi
+    local ready
+    case "$kind" in
+        mysql)
+            image="mysql:8"
+            docker run -d --name "$name" --network "$NETWORK" --network-alias "$kind" \
+                -e MYSQL_ROOT_PASSWORD="$DB_PASSWORD" -e MYSQL_DATABASE="$DB_NAME" "$image" >/dev/null || return 1
+            # Query over TCP: the socket answers during initialisation, before the real server is up.
+            ready="mysql -h127.0.0.1 -uroot -p$DB_PASSWORD -e 'select 1' $DB_NAME"
+            ;;
+        mariadb)
+            image="mariadb:11"
+            docker run -d --name "$name" --network "$NETWORK" --network-alias "$kind" \
+                -e MARIADB_ROOT_PASSWORD="$DB_PASSWORD" -e MARIADB_DATABASE="$DB_NAME" "$image" >/dev/null || return 1
+            ready="mariadb -h127.0.0.1 -uroot -p$DB_PASSWORD -e 'select 1' $DB_NAME"
+            ;;
+        pgsql)
+            image="postgres:17"
+            docker run -d --name "$name" --network "$NETWORK" --network-alias "$kind" \
+                -e POSTGRES_PASSWORD="$DB_PASSWORD" -e POSTGRES_DB="$DB_NAME" "$image" >/dev/null || return 1
+            ready="psql -h127.0.0.1 -Upostgres -c 'select 1' $DB_NAME"
+            ;;
+    esac
     STARTED="$STARTED $name"
 
     echo "Waiting for $image" >&2
-    local tries=0
-    # Query over TCP: the socket answers during initialisation, before the real server is up.
-    until docker exec "$name" sh -c "(command -v mariadb >/dev/null && mariadb -h127.0.0.1 -uroot -p$DB_PASSWORD -e 'select 1' $DB_NAME || mysql -h127.0.0.1 -uroot -p$DB_PASSWORD -e 'select 1' $DB_NAME)" >/dev/null 2>&1; do
-        tries=$((tries + 1))
-        if [ "$tries" -gt 90 ]; then
+    local waited=0
+    until docker exec -e PGPASSWORD="$DB_PASSWORD" "$name" sh -c "$ready" >/dev/null 2>&1; do
+        waited=$((waited + 3))
+        if [ "$waited" -gt "${DB_WAIT:-600}" ]; then
             echo "$image did not become ready" >&2
             return 1
         fi
-        sleep 2
+        sleep 3
     done
 }
 
@@ -154,9 +168,15 @@ run_cell() {
         local connection="$db"
         [ "$laravel" = "10" ] && connection="mysql"
         network_args="--network $NETWORK"
-        env_args="$env_args -e DB_CONNECTION=$connection -e DB_HOST=$db -e DB_PORT=3306 -e DB_DATABASE=$DB_NAME -e DB_USERNAME=root -e DB_PASSWORD=$DB_PASSWORD"
-        # The MySQL-only test must run here, not be skipped.
-        phpunit="$phpunit --fail-on-skipped"
+        local port="3306" user="root"
+        if [ "$db" = "pgsql" ]; then
+            port="5432"
+            user="postgres"
+        else
+            # The MySQL and MariaDB tests must run here, not be skipped.
+            phpunit="$phpunit --fail-on-skipped"
+        fi
+        env_args="$env_args -e DB_CONNECTION=$connection -e DB_HOST=$db -e DB_PORT=$port -e DB_DATABASE=$DB_NAME -e DB_USERNAME=$user -e DB_PASSWORD=$DB_PASSWORD"
     fi
 
     # shellcheck disable=SC2086

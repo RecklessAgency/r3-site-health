@@ -61,7 +61,7 @@ jobs:
       - name: Run tests
         run: vendor/bin/phpunit
 
-  # Real servers: the read-only transaction only exists on MySQL and MariaDB.
+  # Real servers: server-side read-only, the statement time limit and the lock only exist there.
   database:
     name: Laravel ${{ matrix.laravel }}, PHP ${{ matrix.php }}, ${{ matrix.database }}
     runs-on: ubuntu-latest
@@ -74,6 +74,7 @@ jobs:
           - { laravel: 10, php: '8.1', database: mariadb, connection: mysql, port: 3307 }
           - { laravel: 13, php: '8.6', database: mysql, connection: mysql, port: 3306 }
           - { laravel: 13, php: '8.6', database: mariadb, connection: mariadb, port: 3307 }
+          - { laravel: 13, php: '8.6', database: pgsql, connection: pgsql, port: 5432 }
     services:
       mysql:
         image: mysql:8
@@ -95,12 +96,22 @@ jobs:
         options: >-
           --health-cmd="healthcheck.sh --connect --innodb_initialized"
           --health-interval=5s --health-timeout=5s --health-retries=20
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: matrix
+          POSTGRES_DB: r3_health
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s --health-timeout=5s --health-retries=20
     env:
       DB_CONNECTION: ${{ matrix.connection }}
       DB_HOST: 127.0.0.1
       DB_PORT: ${{ matrix.port }}
       DB_DATABASE: r3_health
-      DB_USERNAME: root
+      DB_USERNAME: ${{ matrix.database == 'pgsql' && 'postgres' || 'root' }}
       DB_PASSWORD: matrix
     steps:
       - uses: actions/checkout@v4
@@ -108,7 +119,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: pdo_mysql
+          extensions: pdo_mysql, pdo_pgsql
           coverage: none
 
       - name: Install dependencies
@@ -121,6 +132,6 @@ jobs:
       - name: Show versions
         run: composer show | grep -E '^(laravel/framework|orchestra/testbench|phpunit/phpunit|nesbot/carbon) '
 
-      # The MySQL-only test must run here, not be skipped.
+      # The MySQL and MariaDB tests must run on those servers, not be skipped.
       - name: Run tests
-        run: vendor/bin/phpunit --fail-on-skipped
+        run: vendor/bin/phpunit ${{ matrix.database != 'pgsql' && '--fail-on-skipped' || '' }}

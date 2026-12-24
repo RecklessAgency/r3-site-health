@@ -39,7 +39,9 @@ class HardeningTest extends TestCase
 
     public function test_a_role_name_that_is_not_valid_utf8_does_not_blank_the_output(): void
     {
-        DB::table('roles')->insert(['id' => 9, 'name' => "ops\xff"]);
+        // The servers refuse to store invalid UTF-8 in a text column, so only SQLite can hold the bad byte.
+        $name = DB::connection()->getDriverName() === 'sqlite' ? "ops\xff" : 'ops';
+        DB::table('roles')->insert(['id' => 9, 'name' => $name]);
         DB::table('model_has_roles')->insert(['role_id' => 9, 'model_type' => 'App\Models\User', 'model_id' => 5]);
         $this->user(1, '2026-12-24 11:00:00');
 
@@ -110,7 +112,7 @@ class HardeningTest extends TestCase
         foreach ([
             'r3-health.accounts.table' => 'users; drop table users',
             'r3-health.accounts.created_at' => 'created_at) or (1=1',
-            'r3-health.statamic.super_column' => 'email',
+            'r3-health.statamic.super_column' => 'super = 1 or 1',
             'permission.table_names.roles' => 'roles as r',
         ] as $key => $value) {
             $original = config($key);
@@ -119,12 +121,7 @@ class HardeningTest extends TestCase
             [, $out] = $this->runHealth();
             $errors = array_filter(array_column(json_decode(trim($out), true)['checks'], 'error'));
 
-            if ($key === 'r3-health.statamic.super_column') {
-                // An identifier, so it is accepted: only its shape is checked.
-                $this->assertSame([], $errors, $key);
-            } else {
-                $this->assertSame(['InvalidConfig'], array_values($errors), $key);
-            }
+            $this->assertSame(['InvalidConfig'], array_values($errors), $key);
 
             config([$key => $original]);
         }
@@ -153,9 +150,9 @@ class HardeningTest extends TestCase
         $this->assertSame(['error' => 'NotRun'], $checks['leaky']);
         $this->assertSame(0, DB::transactionLevel());
 
-        if (! $this->onMySql()) {
+        if (DB::connection()->getDriverName() === 'sqlite') {
             // SQLite stays read-only until the wrapper lets go, so the write
-            // after the rollback failed too. On MySQL it is detected, not prevented.
+            // after the rollback failed too. On a server it is detected, not prevented.
             $this->assertSame(0, DB::table('users')->count());
         }
     }
