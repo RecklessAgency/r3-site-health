@@ -5,14 +5,22 @@ namespace Reckless\SiteHealth\Console;
 use Carbon\CarbonImmutable;
 use Composer\InstalledVersions;
 use Illuminate\Console\Command;
+use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
 use JsonException;
 use Reckless\SiteHealth\Contracts\Check;
+use Reckless\SiteHealth\Contracts\UsesConnections;
+use Reckless\SiteHealth\Support\ReadOnlyGuard;
 use Throwable;
 
 class HealthCommand extends Command
 {
     public const SCHEMA = 1;
+
+    /**
+     * Exit code when another run holds the lock.
+     */
+    public const ALREADY_RUNNING = 3;
 
     protected $signature = 'r3:health
         {--check=* : Check name(s) to run; all checks when omitted}
@@ -43,11 +51,74 @@ class HealthCommand extends Command
         }
 
         $run = $wanted === [] ? $checks : array_intersect_key($checks, array_flip($wanted));
+
+        $previousDefault = DB::getDefaultConnection();
+        $dedicated = config('r3-health.connection');
+
+        if ($dedicated !== null && $dedicated !== '') {
+            if (! $this->isConnectionName($dedicated)) {
+                return $this->emit(['error' => 'InvalidConfig'], self::FAILURE);
+            }
+
+            // Checks use the default connection, so this points them all at the dedicated one.
+            DB::setDefaultConnection($dedicated);
+        }
+
+        $main = DB::connection();
+        $locked = false;
+
+        try {
+            if (! $this->lock($main)) {
+                return $this->emit(['error' => 'AlreadyRunning'], self::ALREADY_RUNNING);
+            }
+            $locked = true;
+
+            [$results, $complete] = $this->runChecks($run, $since);
+        } finally {
+            if ($locked) {
+                $this->unlock($main);
+            }
+
+            DB::setDefaultConnection($previousDefault);
+        }
+
+        return $this->emit([
+            'since' => $since->toIso8601String(),
+            'checks' => $results,
+        ], $complete ? self::SUCCESS : self::FAILURE);
+    }
+
+    /**
+     * @param  array<string, Check>  $run
+     * @return array{0: array<string, array>, 1: bool} results by check name and whether every check ran cleanly
+     */
+    private function runChecks(array $run, CarbonImmutable $since): array
+    {
         $maxIds = (int) config('r3-health.max_ids', 200);
+        $guard = new ReadOnlyGuard(
+            $this->laravel->make('db'),
+            $this->laravel->bound('events') ? $this->laravel->make('events') : null,
+            (int) config('r3-health.statement_timeout_seconds', 5),
+        );
+
         $results = [];
+        $stopped = false;
 
         foreach ($run as $name => $check) {
-            $results[$name] = $this->readOnly(function () use ($check, $since, $maxIds) {
+            if ($stopped) {
+                $results[$name] = ['error' => 'NotRun'];
+
+                continue;
+            }
+
+            $connections = $this->connectionsFor($check);
+            if ($connections === null) {
+                $results[$name] = ['error' => 'InvalidConfig'];
+
+                continue;
+            }
+
+            [$result, $violation] = $guard->run($connections, function () use ($check, $since, $maxIds) {
                 try {
                     return $check->run($since)->toArray($maxIds);
                 } catch (Throwable $e) {
@@ -55,12 +126,87 @@ class HealthCommand extends Command
                     return ['error' => class_basename($e)];
                 }
             });
+
+            if ($violation !== null) {
+                // The check left the read-only wrapper, so nothing it returned is
+                // trusted and no further check runs on this connection state.
+                $result = ['error' => $violation];
+                $stopped = true;
+            }
+
+            $results[$name] = $result;
         }
 
-        return $this->emit([
-            'since' => $since->toIso8601String(),
-            'checks' => $results,
-        ]);
+        return [$results, ! $stopped];
+    }
+
+    /**
+     * The connection the command runs on plus any the check declares.
+     *
+     * @return array<int, string>|null null when the check names a connection that is not configured
+     */
+    private function connectionsFor(Check $check): ?array
+    {
+        $names = [DB::getDefaultConnection()];
+
+        if ($check instanceof UsesConnections) {
+            try {
+                $declared = $check->connections();
+            } catch (Throwable) {
+                return null;
+            }
+
+            foreach ($declared as $name) {
+                if (! $this->isConnectionName($name)) {
+                    return null;
+                }
+
+                $names[] = $name;
+            }
+        }
+
+        return array_values(array_unique($names));
+    }
+
+    private function isConnectionName(mixed $name): bool
+    {
+        return is_string($name) && $name !== '' && is_array(config("database.connections.$name"));
+    }
+
+    /**
+     * Take a server-side named lock so two runs cannot overlap. MySQL and
+     * MariaDB only: the lock needs no cache and no table, and the server frees
+     * it if the process dies.
+     */
+    private function lock(Connection $connection): bool
+    {
+        if (! in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
+            return true;
+        }
+
+        return (int) $connection->selectOne('SELECT GET_LOCK(?, 0) AS l', [self::lockName($connection)])->l === 1;
+    }
+
+    private function unlock(Connection $connection): void
+    {
+        if (! in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
+            return;
+        }
+
+        try {
+            $connection->selectOne('SELECT RELEASE_LOCK(?) AS l', [self::lockName($connection)]);
+        } catch (Throwable) {
+            // The server frees the lock when the connection closes.
+        }
+    }
+
+    /**
+     * Named locks are shared by every database on a server, so the name carries
+     * the database: two sites on one server must not block each other.
+     */
+    public static function lockName(Connection $connection): string
+    {
+        return 'r3-health:'.substr(hash('sha256', (string) $connection->getDatabaseName()), 0, 32);
     }
 
     /**
@@ -109,30 +255,6 @@ class HealthCommand extends Command
         }
 
         return CarbonImmutable::now()->subMinutes($minutes);
-    }
-
-    /**
-     * Run inside a transaction that is always rolled back, read-only where the
-     * database supports it, so a check can never change data.
-     */
-    private function readOnly(callable $callback): mixed
-    {
-        $connection = DB::connection();
-
-        // MySQL only allows this outside a transaction; inside one (for example a
-        // test wrapped in a transaction) the rolled-back savepoint still applies.
-        if ($connection->transactionLevel() === 0
-            && in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
-            $connection->statement('SET TRANSACTION READ ONLY');
-        }
-
-        $connection->beginTransaction();
-
-        try {
-            return $callback();
-        } finally {
-            $connection->rollBack();
-        }
     }
 
     private function emit(array $payload, int $status = self::SUCCESS): int

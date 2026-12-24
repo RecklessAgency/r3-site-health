@@ -13,6 +13,16 @@ return [
         Reckless\SiteHealth\Checks\StatamicSuperUsers::class,
     ],
 
+    /*
+    | Database connection the command runs on (a key of database.connections).
+    | Null means the default connection. The strongest setup is a connection
+    | whose database user has SELECT only: then the server itself refuses writes.
+    */
+    'connection' => env('R3_HEALTH_CONNECTION'),
+
+    // Longest one statement may run, in seconds, on MySQL, MariaDB and PostgreSQL. 0 for no limit.
+    'statement_timeout_seconds' => 5,
+
     // Most IDs any one check returns. The count is always exact.
     'max_ids' => 200,
 

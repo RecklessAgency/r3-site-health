@@ -5,8 +5,10 @@ namespace Reckless\SiteHealth\Tests;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Reckless\SiteHealth\Console\HealthCommand;
 use Reckless\SiteHealth\Contracts\Check;
 use Reckless\SiteHealth\Result;
+use Reckless\SiteHealth\Support\ReadOnlyGuard;
 
 class HealthCommandTest extends TestCase
 {
@@ -90,19 +92,29 @@ class HealthCommandTest extends TestCase
     {
         config()->set('r3-health.checks', [WritingCheck::class]);
 
-        $this->health([]);
+        $out = $this->health([]);
 
+        // SQLite, MySQL and MariaDB refuse the insert outright.
+        $this->assertSame(['error' => 'QueryException'], $out['checks']['writing']);
         $this->assertSame(0, DB::transactionLevel());
         $this->assertSame(0, DB::table('users')->count());
+
+        // Read-only ends with the check: the connection can write again afterwards.
+        $this->user(1, '2026-12-24 11:00:00');
+        $this->assertSame(1, DB::table('users')->count());
     }
 
-    public function test_a_write_inside_a_check_fails_on_mysql_and_is_rolled_back(): void
+    public function test_mysql_gets_a_read_only_transaction_and_a_statement_time_limit(): void
     {
         if (! $this->onMySql()) {
             $this->markTestSkipped('Needs a MySQL or MariaDB server: set DB_CONNECTION.');
         }
 
         config()->set('r3-health.checks', [WritingCheck::class]);
+        config()->set('r3-health.statement_timeout_seconds', 3);
+
+        $variable = ReadOnlyGuard::isMariaDb(DB::connection()) ? 'max_statement_time' : 'max_execution_time';
+        $before = DB::selectOne("SELECT @@SESSION.$variable AS v")->v;
 
         $statements = [];
         DB::listen(function ($query) use (&$statements) {
@@ -111,18 +123,57 @@ class HealthCommandTest extends TestCase
 
         $out = $this->health([]);
 
-        // The server refuses the insert, so the check reports an error rather than a result.
         $this->assertSame(['error' => 'QueryException'], $out['checks']['writing']);
         $this->assertContains('SET TRANSACTION READ ONLY', $statements);
+        $this->assertContains(
+            $variable === 'max_statement_time' ? 'SET SESSION max_statement_time = 3' : 'SET SESSION MAX_EXECUTION_TIME = 3000',
+            $statements,
+        );
+        $this->assertEquals($before, DB::selectOne("SELECT @@SESSION.$variable AS v")->v);
         $this->assertSame(0, DB::transactionLevel());
         $this->assertSame(0, DB::table('users')->count());
-
-        // Read-only covers that one transaction: the connection can write again afterwards.
-        $this->user(1, '2026-12-24 11:00:00');
-        $this->assertSame(1, DB::table('users')->count());
     }
 
-    public function test_inside_an_open_transaction_the_write_is_still_rolled_back(): void
+    public function test_a_slow_statement_is_cut_short_on_mysql(): void
+    {
+        if (! $this->onMySql()) {
+            $this->markTestSkipped('Needs a MySQL or MariaDB server: set DB_CONNECTION.');
+        }
+
+        config()->set('r3-health.checks', [SlowCheck::class]);
+        config()->set('r3-health.statement_timeout_seconds', 1);
+
+        $started = microtime(true);
+        $this->health([]);
+
+        $this->assertLessThan(5, microtime(true) - $started);
+    }
+
+    public function test_a_second_run_is_refused_while_one_holds_the_lock_on_mysql(): void
+    {
+        if (! $this->onMySql()) {
+            $this->markTestSkipped('Needs a MySQL or MariaDB server: set DB_CONNECTION.');
+        }
+
+        // Another session on the same server, standing in for a run in progress.
+        config()->set('database.connections.holder', config('database.connections.'.DB::getDefaultConnection()));
+        $lock = HealthCommand::lockName(DB::connection());
+        $this->assertSame(1, (int) DB::connection('holder')->selectOne('SELECT GET_LOCK(?, 0) AS l', [$lock])->l);
+
+        [$exit, $out] = $this->runHealth();
+
+        $this->assertSame(3, $exit);
+        $this->assertSame('AlreadyRunning', json_decode(trim($out), true)['error']);
+
+        DB::connection('holder')->selectOne('SELECT RELEASE_LOCK(?) AS l', [$lock]);
+        DB::purge('holder');
+
+        [$exit] = $this->runHealth();
+
+        $this->assertSame(0, $exit);
+    }
+
+    public function test_inside_an_open_transaction_the_write_is_still_undone(): void
     {
         config()->set('r3-health.checks', [WritingCheck::class]);
 
@@ -135,10 +186,15 @@ class HealthCommandTest extends TestCase
 
         $out = $this->health([]);
 
-        // The transaction cannot be made read-only once it is open, so the
-        // write runs and the savepoint around the check undoes it.
-        $this->assertSame(1, $out['checks']['writing']['count']);
-        $this->assertNotContains('SET TRANSACTION READ ONLY', $statements);
+        if ($this->onMySql()) {
+            // MySQL cannot make a transaction read-only once it is open, so the
+            // write runs and the savepoint around the check undoes it.
+            $this->assertSame(1, $out['checks']['writing']['count']);
+            $this->assertNotContains('SET TRANSACTION READ ONLY', $statements);
+        } else {
+            $this->assertSame(['error' => 'QueryException'], $out['checks']['writing']);
+        }
+
         $this->assertSame(1, DB::transactionLevel());
         $this->assertSame(0, DB::table('users')->count());
 
@@ -198,5 +254,25 @@ class FailingCheck implements Check
     public function run(CarbonImmutable $since): Result
     {
         throw new \RuntimeException('secret detail from request data');
+    }
+}
+
+class SlowCheck implements Check
+{
+    public function name(): string
+    {
+        return 'slow';
+    }
+
+    public function description(): string
+    {
+        return 'Runs a statement that takes ten seconds.';
+    }
+
+    public function run(CarbonImmutable $since): Result
+    {
+        DB::select('SELECT SLEEP(10)');
+
+        return new Result(0);
     }
 }

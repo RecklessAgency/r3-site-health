@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Reckless\SiteHealth\Console\HealthCommand;
 use Reckless\SiteHealth\Contracts\Check;
+use Reckless\SiteHealth\Contracts\UsesConnections;
 use Reckless\SiteHealth\Result;
 
 /**
@@ -140,6 +141,95 @@ class HardeningTest extends TestCase
         $this->assertSame(['leaky' => ''], $out['checks']);
     }
 
+    public function test_a_check_that_ends_the_transaction_is_reported_and_stops_the_run(): void
+    {
+        config(['r3-health.checks' => [EscapingCheck::class, LeakyCheck::class]]);
+
+        [$exit, $out] = $this->runHealth();
+        $checks = json_decode(trim($out), true)['checks'];
+
+        $this->assertSame(1, $exit);
+        $this->assertSame(['error' => 'TransactionTampered'], $checks['escaping']);
+        $this->assertSame(['error' => 'NotRun'], $checks['leaky']);
+        $this->assertSame(0, DB::transactionLevel());
+
+        if (! $this->onMySql()) {
+            // SQLite stays read-only until the wrapper lets go, so the write
+            // after the rollback failed too. On MySQL it is detected, not prevented.
+            $this->assertSame(0, DB::table('users')->count());
+        }
+    }
+
+    public function test_a_check_that_commits_is_reported_too(): void
+    {
+        config(['r3-health.checks' => [CommittingCheck::class]]);
+
+        [$exit, $out] = $this->runHealth();
+
+        $this->assertSame(1, $exit);
+        $this->assertSame(['error' => 'TransactionTampered'], json_decode(trim($out), true)['checks']['committing']);
+    }
+
+    public function test_a_declared_second_connection_is_read_only_too(): void
+    {
+        config(['r3-health.checks' => [DeclaredSecondConnectionCheck::class]]);
+
+        [$exit, $out] = $this->runHealth();
+
+        $this->assertSame(0, $exit);
+        $this->assertSame(['error' => 'QueryException'], json_decode(trim($out), true)['checks']['second-declared']);
+        $this->assertSame(0, DB::connection('second')->table('audit')->count());
+        $this->assertSame(0, DB::connection('second')->transactionLevel());
+
+        // And it is writable again afterwards.
+        DB::connection('second')->table('audit')->insert(['note' => 'after']);
+        $this->assertSame(1, DB::connection('second')->table('audit')->count());
+    }
+
+    public function test_a_query_on_an_undeclared_connection_is_reported_and_stops_the_run(): void
+    {
+        config(['r3-health.checks' => [SecondConnectionCheck::class, LeakyCheck::class]]);
+
+        [$exit, $out] = $this->runHealth();
+        $checks = json_decode(trim($out), true)['checks'];
+
+        $this->assertSame(1, $exit);
+        $this->assertSame(['error' => 'UndeclaredConnection'], $checks['second-connection']);
+        $this->assertSame(['error' => 'NotRun'], $checks['leaky']);
+    }
+
+    public function test_a_check_that_declares_an_unknown_connection_does_not_run(): void
+    {
+        config(['r3-health.checks' => [UnknownConnectionCheck::class]]);
+
+        [, $out] = $this->runHealth();
+
+        $this->assertSame(['error' => 'InvalidConfig'], json_decode(trim($out), true)['checks']['unknown-connection']);
+    }
+
+    public function test_the_command_can_run_on_a_dedicated_connection(): void
+    {
+        Schema::connection('second')->create('users', function (Blueprint $t) {
+            $t->id();
+            $t->timestamps();
+        });
+        DB::connection('second')->table('users')->insert(['id' => 77, 'created_at' => '2026-12-24 11:00:00']);
+        $this->user(1, '2026-12-24 11:00:00');
+        $default = DB::getDefaultConnection();
+
+        config(['r3-health.connection' => 'second']);
+        $check = $this->health(['--check' => ['accounts-created']])['checks']['accounts-created'];
+
+        $this->assertSame([77], $check['ids']);
+        $this->assertSame($default, DB::getDefaultConnection());
+
+        config(['r3-health.connection' => 'no-such-connection']);
+        [$exit, $out] = $this->runHealth();
+
+        $this->assertSame(1, $exit);
+        $this->assertSame('InvalidConfig', json_decode(trim($out), true)['error']);
+    }
+
     public function test_output_that_cannot_be_encoded_is_an_error_object_not_an_empty_line(): void
     {
         [$line, $encoded] = HealthCommand::encode(['schema' => 1, 'checks' => ['x' => ['meta' => ['ratio' => NAN]]]]);
@@ -184,5 +274,87 @@ class LeakyCheck implements Check
                 'per_hour' => ['2026-12-24T09:00' => 2, 'email' => 'jane@example.test', 'inner' => ['a' => 1, 'deeper' => ['b' => 2]]],
             ],
         );
+    }
+}
+
+class EscapingCheck implements Check
+{
+    public function name(): string
+    {
+        return 'escaping';
+    }
+
+    public function description(): string
+    {
+        return 'Ends the wrapper transaction, then writes.';
+    }
+
+    public function run(CarbonImmutable $since): Result
+    {
+        DB::rollBack();
+        DB::table('users')->insert(['email' => 'written-by-check@example.test']);
+
+        return new Result(0);
+    }
+}
+
+class CommittingCheck extends EscapingCheck
+{
+    public function name(): string
+    {
+        return 'committing';
+    }
+
+    public function run(CarbonImmutable $since): Result
+    {
+        DB::commit();
+
+        return new Result(0);
+    }
+}
+
+class SecondConnectionCheck implements Check
+{
+    public function name(): string
+    {
+        return 'second-connection';
+    }
+
+    public function description(): string
+    {
+        return 'Writes on a connection it has not declared.';
+    }
+
+    public function run(CarbonImmutable $since): Result
+    {
+        DB::connection('second')->table('audit')->insert(['note' => 'seen']);
+
+        return new Result(0);
+    }
+}
+
+class DeclaredSecondConnectionCheck extends SecondConnectionCheck implements UsesConnections
+{
+    public function name(): string
+    {
+        return 'second-declared';
+    }
+
+    public function connections(): array
+    {
+        return ['second'];
+    }
+}
+
+class UnknownConnectionCheck extends SecondConnectionCheck implements UsesConnections
+{
+    public function name(): string
+    {
+        return 'unknown-connection';
+    }
+
+    public function connections(): array
+    {
+        return ['no-such-connection'];
     }
 }

@@ -29,6 +29,9 @@ abstract class TestCase extends Testbench
 
         $app['config']->set('database.default', $connection);
 
+        // A second database, for checks that read from more than one.
+        $app['config']->set('database.connections.second', ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']);
+
         if ($connection !== 'testing') {
             $app['config']->set("database.connections.$connection", [
                 'driver' => $connection,
@@ -69,6 +72,11 @@ abstract class TestCase extends Testbench
             $t->unsignedBigInteger('model_id');
         });
 
+        Schema::connection('second')->create('audit', function (Blueprint $t) {
+            $t->id();
+            $t->string('note');
+        });
+
         DB::table('roles')->insert([['id' => 1, 'name' => 'customer'], ['id' => 2, 'name' => 'cms'], ['id' => 3, 'name' => 'admin']]);
     }
 
@@ -79,6 +87,7 @@ abstract class TestCase extends Testbench
         }
 
         $this->dropTables();
+        DB::purge('second');
 
         CarbonImmutable::setTestNow();
 
