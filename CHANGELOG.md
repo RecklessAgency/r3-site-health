@@ -2,7 +2,7 @@
 
 Notable changes to this package. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.2.0 - 2026-12-25
 
 Wider version support and the fixes from a security review of the command's guarantees. The output of every check changes shape, so the consumer needs updating with this release.
 
